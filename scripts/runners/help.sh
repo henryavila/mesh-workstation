@@ -73,7 +73,7 @@ commands="$tmp/commands.tsv"
 details="$tmp/details"
 mkdir -p "$details"
 
-if ! MESH_HELP_PLAIN=1 "$MESH_BIN" __commands > "$commands"; then
+if ! MESH_HELP_PLAIN=1 "$MESH_BIN" __commands --all > "$commands"; then
     exit $?
 fi
 

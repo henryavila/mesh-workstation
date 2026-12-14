@@ -71,6 +71,7 @@ function detailItems(cmd: HelpCommand): DescriptionItem[] {
     { term: 'command', value: `mesh ${cmd.name}` },
     { term: 'summary', value: cmd.summary, muted: true },
     { term: 'group', value: cmd.group },
+    { term: 'visibility', value: cmd.visibility },
     { term: 'fanout', value: cmd.fanout === 'allowed' ? 'allowed' : 'none' },
   ];
 }
