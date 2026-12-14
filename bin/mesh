@@ -102,10 +102,12 @@ _mesh_load_extensions
 
 # ─── Help ──────────────────────────────────────────────────────────
 
-_mesh_print_public_command_table() {
-    local name summary _group _origin _visibility _fanout
-    mesh_command_emit_tsv | while IFS=$'\t' read -r name summary _group _origin _visibility _fanout; do
+_mesh_print_command_table() {
+    local scope="$1" name summary _group _origin visibility _fanout
+    mesh_command_emit_tsv --all | while IFS=$'\t' read -r name summary _group _origin visibility _fanout; do
         [[ -n "$name" ]] || continue
+        [[ "$scope" == "hidden" && "$visibility" != "hidden" ]] && continue
+        [[ "$scope" == "public" && "$visibility" != "public" ]] && continue
         printf '  %-22s %s\n' "$name" "$summary"
     done
 }
@@ -123,7 +125,12 @@ Usage:
 
 Commands:
 EOF
-    _mesh_print_public_command_table
+    _mesh_print_command_table public
+    local private_table
+    private_table="$(_mesh_print_command_table hidden)"
+    if [[ -n "$private_table" ]]; then
+        printf '\nPrivate commands:\n%s\n' "$private_table"
+    fi
     cat <<'EOF'
 
 Help:

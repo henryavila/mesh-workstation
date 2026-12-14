@@ -2,9 +2,11 @@
 # tests/integration/mesh-help.test.sh
 #
 # Contract for registry-derived mesh help:
-#   - top-level help lists exactly the public commands from `mesh __commands`
-#   - hidden/internal commands are omitted
-#   - registered public commands expose non-mutating help
+#   - top-level help lists every public command and every hidden command
+#     (hidden ones under "Private commands"), derived automatically from the
+#     registry
+#   - internal commands are omitted
+#   - registered non-internal commands expose non-mutating help
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -67,7 +69,12 @@ write_stub "$MESH_HOME_FAKE/lib/personal-clone.sh"
 write_stub "$MESH_HOME_FAKE/lib/secret.sh"
 
 cat > "$MODULES/10-extra.sh" <<'SH'
-cmd_hidden() { :; }
+cmd_hidden() {
+    case "${1:-}" in
+        -h|--help) printf 'HELP:hidden\n' ;;
+        *) : ;;
+    esac
+}
 cmd_internal() { :; }
 cmd_zeta_public() {
     case "${1:-}" in
@@ -111,38 +118,35 @@ run_mesh() {
     "$MESH" "$@"
 }
 
-public_command_names() {
-    awk -F '\t' '{ print $1 }'
-}
-
 help_command_names() {
     awk '
-        /^Commands:$/ { in_commands = 1; next }
-        in_commands && /^$/ { exit }
+        /^(Commands|Private commands):$/ { in_commands = 1; next }
+        in_commands && /^$/ { in_commands = 0; next }
         in_commands && /^  [a-z][a-z0-9-]+[[:space:]]/ { print $1 }
     '
 }
 
 echo "top-level help derives command list from registry"
-commands_out="$(run_mesh __commands 2>&1)"
+commands_out="$(run_mesh __commands --all 2>&1)"
 rc=$?
-assert_eq "$rc" 0 "__commands exits 0"
+assert_eq "$rc" 0 "__commands --all exits 0"
 
 help_out="$(run_mesh --help 2>&1)"
 rc=$?
 assert_eq "$rc" 0 "mesh --help exits 0"
 
-expected_names="$(printf '%s\n' "$commands_out" | public_command_names)"
-actual_names="$(printf '%s\n' "$help_out" | help_command_names)"
-assert_eq "$actual_names" "$expected_names" "help command table matches public __commands names"
+expected_names="$(printf '%s\n' "$commands_out" | awk -F '\t' '$5 != "internal" { print $1 }' | LC_ALL=C sort)"
+actual_names="$(printf '%s\n' "$help_out" | help_command_names | LC_ALL=C sort)"
+assert_eq "$actual_names" "$expected_names" "help command table matches every non-internal registry command"
+assert_contains "$help_out" "Private commands:" "help has a private command section"
 assert_contains "$help_out" "zeta-public" "help includes public module command"
-assert_not_contains "$help_out" "hidden-cmd" "help omits hidden module command"
+assert_contains "$help_out" "hidden-cmd" "help includes hidden module command"
 assert_not_contains "$help_out" "internal-cmd" "help omits internal module command"
 assert_not_contains "$help_out" "__commands" "help omits internal producer command"
 assert_not_contains "$help_out" "Subcommands:" "top-level plain help stays compact"
 
 echo
-echo "registered public commands expose help"
+echo "registered commands expose help"
 while IFS= read -r name; do
     [[ -n "$name" ]] || continue
     out="$(run_mesh "$name" -h 2>&1)"
