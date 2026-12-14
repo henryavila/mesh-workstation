@@ -15,6 +15,10 @@
 #   mesh secret list                 integrations + per-machine + replication status.
 #   mesh secret doctor               drift / health checks.
 #   mesh secret deploy               decrypt+place all enabled Tier-2 files; run logins.
+#   mesh secret env [--path|--keys|--print|--install|--uninstall]
+#                                    where the env-token store lives, load it in
+#                                    this shell (--print) or in every new one
+#                                    (--install edits the shell's rc).
 #   mesh secret push                 push pending commits (after a failed auto-push).
 #
 # "Saved" means "replicated": add/set/rm commit AND push, and say so up front.
@@ -402,6 +406,204 @@ _deploy_env_store() {
     deploy_one "secrets/secrets.env|$ENV_DST|overwrite|0600" "$ID_DIR" && ok "env-tokens → $ENV_DST"
 }
 
+# Keys declared in a secrets.env-style file (names only, never the values).
+# Accepts both `export KEY=value` (what deploy writes) and a bare `KEY=value`.
+_env_keys() {
+    sed -n -e 's/^[[:space:]]*export[[:space:]][[:space:]]*\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' \
+           -e 's/^[[:space:]]*\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' "$1" 2>/dev/null
+}
+
+# File to read env-tokens from: the deployed runtime copy first (that is what
+# tools actually see), else the repo store when it is unlocked here.
+_env_readable_file() {
+    if [ -f "$ENV_DST" ]; then printf '%s' "$ENV_DST"; return 0; fi
+    if [ -f "$ENV_SRC" ]; then
+        if _is_ciphertext "$ENV_SRC"; then
+            fail "secrets.env is still encrypted here. Run: mesh secret unlock"
+            return 1
+        fi
+        printf '%s' "$ENV_SRC"; return 0
+    fi
+    fail "no env-token store yet. Add one with: mesh secret add"
+    return 1
+}
+
+# ── env loading into a shell ─────────────────────────────────────────────────
+
+_SECRETS_ENV_SLOT="mesh-secrets"
+
+# The lines written to the shell rc (or to a *.d fragment).
+_env_rc_block() {
+    cat <<'EOF'
+# mesh secrets: export env-tokens from the deployed store (mesh secret deploy)
+if [ -r "${XDG_STATE_HOME:-$HOME/.local/state}/mesh/secrets.env" ]; then
+    set -a
+    . "${XDG_STATE_HOME:-$HOME/.local/state}/mesh/secrets.env"
+    set +a
+fi
+EOF
+}
+
+# The shell the user is in. $SHELL first: this CLI itself always runs under
+# bash, so BASH_VERSION would otherwise win even inside a zsh session.
+_current_shell() {
+    case "${SHELL:-}" in
+        */zsh)  printf 'zsh'; return 0 ;;
+        */bash) printf 'bash'; return 0 ;;
+    esac
+    if [ -n "${ZSH_VERSION:-}" ]; then printf 'zsh'
+    elif [ -n "${BASH_VERSION:-}" ]; then printf 'bash'
+    else basename "${SHELL:-sh}"; fi
+}
+
+# _env_rc_target <shell> → "<fragment|block> <path>"
+# A *.d fragment dir (how mesh ships shell snippets) wins; otherwise a
+# mesh-managed block inside the shell's own rc.
+_env_rc_target() {
+    local sh="$1" rc dir
+    case "$sh" in
+        zsh)
+            rc="${ZDOTDIR:-$HOME}/.zshrc"
+            dir="${ZDOTDIR:-$HOME}/.zshrc.d" ;;
+        bash)
+            rc="$HOME/.bashrc"
+            dir="$HOME/.bashrc.d" ;;
+        *)
+            fail "unsupported shell '$sh' (zsh and bash only)"
+            return 1 ;;
+    esac
+    if [ -d "$dir" ]; then
+        printf 'fragment %s/98-mesh-secrets.sh\n' "$dir"
+    else
+        printf 'block %s\n' "$rc"
+    fi
+}
+
+_env_block_present() {
+    grep -q "^# >>> BEGIN mesh-managed: $_SECRETS_ENV_SLOT >>>$" "$1" 2>/dev/null
+}
+
+_env_block_remove() {
+    local target="$1" tmp="$1.mesh-tmp"
+    awk -v begin="# >>> BEGIN mesh-managed: $_SECRETS_ENV_SLOT >>>" \
+        -v end="# <<< END mesh-managed: $_SECRETS_ENV_SLOT <<<" '
+        $0 == begin { skip = 1; next }
+        $0 == end   { skip = 0; next }
+        skip != 1   { print }
+    ' "$target" > "$tmp" && mv "$tmp" "$target"
+}
+
+# Add the source block to the rc of the shell in use (idempotent).
+secret_env_install() {
+    local sh target kind path
+    sh="$(_current_shell)"
+    target="$(_env_rc_target "$sh")" || return 1
+    kind="${target%% *}"; path="${target#* }"
+
+    if [ "$kind" = "fragment" ]; then
+        mkdir -p "$(dirname "$path")"
+        _env_rc_block > "$path"
+        ok "secrets will load in every new $sh shell: $path"
+    else
+        touch "$path"
+        if _env_block_present "$path"; then
+            ok "already installed in $path"
+        else
+            {
+                printf '\n# >>> BEGIN mesh-managed: %s >>>\n' "$_SECRETS_ENV_SLOT"
+                _env_rc_block
+                printf '# <<< END mesh-managed: %s <<<\n' "$_SECRETS_ENV_SLOT"
+            } >> "$path"
+            ok "secrets will load in every new $sh shell: $path"
+        fi
+    fi
+    info "load them in the current shell now:  eval \"\$(mesh secret env --print)\""
+    return 0
+}
+
+# Remove what secret_env_install added (leaves the rest of the rc untouched).
+secret_env_uninstall() {
+    local sh target kind path
+    sh="$(_current_shell)"
+    target="$(_env_rc_target "$sh")" || return 1
+    kind="${target%% *}"; path="${target#* }"
+
+    if [ "$kind" = "fragment" ]; then
+        if [ -f "$path" ]; then rm -f "$path"; ok "removed $path"
+        else info "not installed ($path absent)"; fi
+    elif _env_block_present "$path"; then
+        _env_block_remove "$path"
+        ok "removed the mesh-managed block from $path"
+    else
+        info "not installed in $path"
+    fi
+    return 0
+}
+
+# mesh secret env [--path|--keys|--print|--install|--uninstall]
+#   (none)      show the store paths and how many keys are already in this shell
+#   --path      print the runtime path the install engine sources
+#   --keys      list the key names (never the values)
+#   --install   load the store in every new shell of the shell in use (edits rc)
+#   --uninstall remove that loading block again
+#   --print     print `export KEY='value'` lines to load in the CURRENT shell:
+#                 eval "$(mesh secret env --print)"
+secret_env() {
+    local mode="${1:-info}" file k v total loaded
+    case "$mode" in
+        info|--path|--keys|--print|--install|--uninstall) ;;
+        *) fail "unknown option '$mode' (use --path, --keys, --print, --install or --uninstall)"; return 2 ;;
+    esac
+
+    if [ "$mode" = "--install" ];   then secret_env_install;   return $?; fi
+    if [ "$mode" = "--uninstall" ]; then secret_env_uninstall; return $?; fi
+    if [ "$mode" = "--path" ];      then printf '%s\n' "$ENV_DST"; return 0; fi
+
+    file="$(_env_readable_file)" || return 1
+
+    if [ "$mode" = "--keys" ]; then _env_keys "$file"; return 0; fi
+
+    if [ "$mode" = "--print" ]; then
+        # Values go to stdout on purpose (the caller evals them); the warning
+        # goes to stderr so it shows without polluting the evaluated output.
+        warn "printing secret values to stdout for: eval \"\$(mesh secret env --print)\"" >&2
+        # Source in a subshell so values expand exactly as the install engine
+        # does, then re-print them safely quoted.
+        (
+            set -a
+            # shellcheck disable=SC1090
+            . "$file"
+            set +a
+            _env_keys "$file" | while IFS= read -r k; do
+                eval "v=\${$k-}"
+                printf 'export %s=%q\n' "$k" "$v"
+            done
+        )
+        return 0
+    fi
+
+    # info
+    printf 'runtime: %s%s\n' "$ENV_DST" \
+        "$([ -f "$ENV_DST" ] && printf ' (present)' || printf ' (absent)')"
+    printf 'source:  %s' "$ENV_SRC"
+    if [ -f "$ENV_SRC" ]; then
+        if _is_ciphertext "$ENV_SRC"; then printf ' (locked)\n'; else printf ' (unlocked)\n'; fi
+    else
+        printf ' (absent)\n'
+    fi
+    total=0; loaded=0
+    for k in $(_env_keys "$file"); do
+        total=$((total + 1))
+        eval "[ -n \"\${$k+x}\" ]" && loaded=$((loaded + 1))
+    done
+    printf 'loaded in this shell: %s of %s key(s)\n' "$loaded" "$total"
+    if [ "$loaded" -lt "$total" ]; then
+        printf 'load now:            eval "$(mesh secret env --print)"\n'
+    fi
+    printf 'every new shell:     mesh secret env --install\n'
+    return 0
+}
+
 secret_list() {
     _manifest_load || return 1
     local n="${INTEGRATION_COUNT:-0}"
@@ -665,6 +867,12 @@ Usage: mesh secret <verb>
   list                 Show integrations + per-machine + replication status.
   doctor               Health / drift checks.
   deploy               Place all enabled Tier-2 files; run pending logins.
+  env [--path|--keys|--print|--install|--uninstall]
+                       Where the env-token store lives (--path), its key names
+                       (--keys), the export lines to load into the current shell
+                       (--print):  eval "$(mesh secret env --print)"; or the rc
+                       edit that loads it in every new shell (--install), and
+                       its undo (--uninstall).
   offer-unlock         If secrets exist but are still locked here, ask for the
                        git-crypt key (used at the end of setup.sh). Headless
                        runs record a critical follow-up instead of prompting.
@@ -686,6 +894,7 @@ case "$verb" in
     list)    secret_list "$@" ;;
     doctor)  secret_doctor "$@" ;;
     deploy)  secret_deploy "$@" ;;
+    env)     secret_env "$@" ;;
     offer-unlock) secret_offer_unlock "$@" ;;
     push)    secret_push "$@" ;;
     guard)   secret_guard "$@" ;;
