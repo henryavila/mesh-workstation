@@ -100,6 +100,55 @@ run deploy >/dev/null 2>&1
 [ -n "$(ls "$FAKE_HOME/.composer/"*.bak-* 2>/dev/null)" ] && ok || no "changed canonical made a backup"
 grep -q '"x":1' "$DEST" && ok || no "changed content deployed"
 
+# --- env: show the store path, list keys, load into the current shell ---
+out="$(run env --path 2>&1)"; rc=$?
+[ "$rc" -eq 0 ] && ok || no "env --path returns rc0"
+[ "$out" = "$EDST" ] && ok || no "env --path prints the runtime store path"
+
+out="$(run env --keys 2>&1)"
+printf '%s' "$out" | grep -qx "ANTHROPIC_API_KEY" && ok || no "env --keys lists the key name"
+
+out="$(run env 2>&1)"; rc=$?
+[ "$rc" -eq 0 ] && ok || no "env info returns rc0"
+printf '%s' "$out" | grep -q "runtime: $EDST" && ok || no "env info shows the runtime path"
+printf '%s' "$out" | grep -q "loaded in this shell" && ok || no "env info reports what is loaded"
+
+# the --print output really loads the value in the calling shell
+eval "$(run env --print 2>/dev/null)"
+[ "${ANTHROPIC_API_KEY:-}" = "sk-test-xyz" ] && ok || no "env --print exports the token for the current shell"
+unset ANTHROPIC_API_KEY
+
+# --install into a *.d fragment dir (the shell in use is zsh; $SHELL decides)
+mkdir -p "$FAKE_HOME/.zshrc.d"
+out="$(SHELL=/bin/zsh run env --install 2>&1)"; rc=$?
+FRAG="$FAKE_HOME/.zshrc.d/98-mesh-secrets.sh"
+[ "$rc" -eq 0 ] && ok || no "env --install returns rc0"
+[ -f "$FRAG" ] && ok || no "env --install wrote the zsh fragment"
+grep -q "mesh/secrets.env" "$FRAG" 2>/dev/null && ok || no "fragment sources the runtime store"
+SHELL=/bin/zsh run env --install >/dev/null 2>&1
+[ "$(grep -c "mesh-managed\|secrets.env" "$FRAG" 2>/dev/null)" -ge 1 ] && ok || no "second install keeps the fragment"
+SHELL=/bin/zsh run env --uninstall >/dev/null 2>&1
+[ ! -f "$FRAG" ] && ok || no "env --uninstall removed the fragment"
+
+# --install with no *.d dir → managed block in ~/.zshrc, idempotent, removable
+rmdir "$FAKE_HOME/.zshrc.d"
+out="$(SHELL=/bin/zsh run env --install 2>&1)"; rc=$?
+[ "$rc" -eq 0 ] && ok || no "env --install (block) returns rc0"
+grep -q "BEGIN mesh-managed: mesh-secrets" "$FAKE_HOME/.zshrc" 2>/dev/null && ok || no "block marker written to .zshrc"
+SHELL=/bin/zsh run env --install >/dev/null 2>&1
+[ "$(grep -c "BEGIN mesh-managed: mesh-secrets" "$FAKE_HOME/.zshrc" 2>/dev/null)" -eq 1 ] && ok || no "block install is idempotent"
+SHELL=/bin/zsh run env --uninstall >/dev/null 2>&1
+grep -q "mesh-managed: mesh-secrets" "$FAKE_HOME/.zshrc" 2>/dev/null && no "env --uninstall left the block behind" || ok
+
+# no runtime copy + locked source → clear unlock hint, rc!=0
+mv "$EDST" "$EDST.saved"
+printf '\000GITCRYPT\000ciphertextblob' > "$ID/secrets/secrets.env"
+out="$(run env --print 2>&1)"; rc=$?
+[ "$rc" -ne 0 ] && ok || no "env fails when the store is locked"
+printf '%s' "$out" | grep -qi "unlock" && ok || no "env locked hint says unlock"
+printf '# env-token store\nexport ANTHROPIC_API_KEY=sk-test-xyz\n' > "$ID/secrets/secrets.env"
+mv "$EDST.saved" "$EDST"
+
 # --- deploy: ciphertext source (repo locked) → warns + rc!=0, never silent-green ---
 # A machine that HAS replicated secrets but is locked must not report success
 # with 0 of N deployed — install.sh's `|| log_warn` relies on the non-zero rc.
