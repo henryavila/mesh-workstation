@@ -548,9 +548,23 @@ secret_env_uninstall() {
 #   --uninstall remove that loading block again
 #   --print     print `export KEY='value'` lines to load in the CURRENT shell:
 #                 eval "$(mesh secret env --print)"
+#   --help      print this usage
 secret_env() {
     local mode="${1:-info}" file k v total loaded
     case "$mode" in
+        --help|-h|help)
+            cat <<'EOF'
+Usage: mesh secret env [--path|--keys|--print|--install|--uninstall]
+
+  (none)      Show the store paths and how many keys are loaded in this shell.
+  --path      Print the runtime store path sourced by new shells.
+  --keys      List the key names (never the values).
+  --print     Print `export KEY='value'` lines to load in the current shell:
+                eval "$(mesh secret env --print)"
+  --install   Load the store in every new shell (edits the shell rc file).
+  --uninstall Remove that loading block again.
+EOF
+            return 0 ;;
         info|--path|--keys|--print|--install|--uninstall) ;;
         *) fail "unknown option '$mode' (use --path, --keys, --print, --install or --uninstall)"; return 2 ;;
     esac

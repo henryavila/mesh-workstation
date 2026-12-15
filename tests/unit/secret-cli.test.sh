@@ -169,6 +169,7 @@ run definitely-not-a-verb >/dev/null 2>&1
 
 # --- dispatch: help ---
 run --help 2>&1 | grep -q "Usage: mesh secret" && ok || no "help prints usage"
+run env --help 2>&1 | grep -q "Usage: mesh secret env" && ok || no "env --help prints env usage"
 
 # --- empty manifest → friendly list ---
 EMPTY="$TMP/empty"; mkdir -p "$EMPTY/secrets"; printf 'version: 1\nintegrations:\n' > "$EMPTY/secrets/manifest.yaml"
